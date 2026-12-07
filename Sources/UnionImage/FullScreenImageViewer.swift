@@ -60,6 +60,44 @@ public final class ImageViewerController {
         )
     }
 
+    /// One picture of a set the viewer pages between: the image, and the
+    /// frame of the thumbnail showing it, which is where it goes home to when
+    /// the viewer closes on it.
+    public struct Page {
+        public let image: UIImage
+        public let sourceFrame: CGRect
+        public let sourceCornerRadius: CGFloat
+
+        public init(image: UIImage, sourceFrame: CGRect, sourceCornerRadius: CGFloat = 0) {
+            self.image = image
+            self.sourceFrame = sourceFrame
+            self.sourceCornerRadius = sourceCornerRadius
+        }
+    }
+
+    /// Opens a set of pictures at one of them. A sideways swipe moves to the
+    /// picture beside it, `activeImage` follows the one on screen, and closing
+    /// sends that one back to its own frame. With one page this is the same
+    /// as showing that image from its frame.
+    public func show(
+        pages: [Page],
+        startingAt index: Int = 0,
+        expandedCornerRadius: CGFloat = 0,
+        showsControls: Bool = true,
+        onShare: ShareHandler? = nil
+    ) {
+        guard !pages.isEmpty else { return }
+        show(
+            pages: pages.map {
+                ImageViewerPage(image: $0.image, sourceFrame: $0.sourceFrame, sourceCornerRadius: $0.sourceCornerRadius)
+            },
+            index: min(max(index, 0), pages.count - 1),
+            expandedCornerRadius: expandedCornerRadius,
+            showsControls: showsControls,
+            onShare: onShare
+        )
+    }
+
     /// Closes the viewer the way its own Close button does, animation and all.
     public func close() {
         viewerViewController?.close()
@@ -73,6 +111,22 @@ public final class ImageViewerController {
         showsControls: Bool,
         onShare: ShareHandler?
     ) {
+        show(
+            pages: [ImageViewerPage(image: image, sourceFrame: sourceFrame, sourceCornerRadius: sourceCornerRadius)],
+            index: 0,
+            expandedCornerRadius: expandedCornerRadius,
+            showsControls: showsControls,
+            onShare: onShare
+        )
+    }
+
+    private func show(
+        pages: [ImageViewerPage],
+        index: Int,
+        expandedCornerRadius: CGFloat,
+        showsControls: Bool,
+        onShare: ShareHandler?
+    ) {
         guard let windowScene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first else { return }
@@ -80,15 +134,17 @@ public final class ImageViewerController {
         displacedResponder = windowScene.windows.lazy.compactMap { $0.firstResponderView }.first
         windowScene.windows.forEach { $0.endEditing(true) }
 
-        activeImage = image
+        activeImage = pages[index].image
 
         let viewerVC = ImageViewerViewController(
-            image: image,
-            sourceFrame: sourceFrame,
-            sourceCornerRadius: sourceCornerRadius,
+            pages: pages,
+            index: index,
             expandedCornerRadius: expandedCornerRadius,
             showsControls: showsControls,
             onShare: onShare,
+            onPageChange: { [weak self] image in
+                self?.activeImage = image
+            },
             onWillDismiss: { [weak self] in
                 self?.restoreDisplacedResponder()
             },
@@ -148,19 +204,36 @@ public final class ImageViewerController {
     }
 }
 
+// MARK: - ImageViewerPage
+
+private struct ImageViewerPage {
+    let image: UIImage
+    // nil means there was nothing on screen to grow out of, so the viewer
+    // dissolves in and out at full size instead of expanding.
+    let sourceFrame: CGRect?
+    let sourceCornerRadius: CGFloat
+}
+
 // MARK: - ImageViewerViewController
 
 private class ImageViewerViewController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
-    private let image: UIImage
-    // nil means there was nothing on screen to grow out of, so the viewer
-    // dissolves in and out at full size instead of expanding.
-    private let sourceFrame: CGRect?
-    private let sourceCornerRadius: CGFloat
+    private let pages: [ImageViewerPage]
+    private var index: Int
     private let expandedCornerRadius: CGFloat
     private let showsControls: Bool
     private let onShare: ImageViewerController.ShareHandler?
+    private let onPageChange: @MainActor (UIImage) -> Void
     private let onWillDismiss: @MainActor () -> Void
     private let onDismiss: @MainActor () -> Void
+
+    private var image: UIImage { pages[index].image }
+    private var sourceFrame: CGRect? { pages[index].sourceFrame }
+    private var sourceCornerRadius: CGFloat { pages[index].sourceCornerRadius }
+
+    private let pageControl = UIPageControl()
+    private var pansSideways = false
+    private var picturesBeside: [UIImageView] = []
+    private var pageTurn: UIViewPropertyAnimator?
 
     private let backgroundView = UIView()
     private let imageView = UIImageView()
@@ -176,6 +249,10 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
     private var returnAnimators: [UIViewPropertyAnimator] = []
 
     private var expandedFrame: CGRect {
+        Self.expandedFrame(of: image)
+    }
+
+    private static func expandedFrame(of image: UIImage) -> CGRect {
         let screenSize = UIScreen.main.bounds.size
         let imageSize = image.size
         let widthRatio = screenSize.width / imageSize.width
@@ -202,21 +279,21 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
     private var dissolves: Bool { sourceFrame == nil }
 
     init(
-        image: UIImage,
-        sourceFrame: CGRect?,
-        sourceCornerRadius: CGFloat,
+        pages: [ImageViewerPage],
+        index: Int,
         expandedCornerRadius: CGFloat,
         showsControls: Bool,
         onShare: ImageViewerController.ShareHandler?,
+        onPageChange: @escaping @MainActor (UIImage) -> Void,
         onWillDismiss: @escaping @MainActor () -> Void,
         onDismiss: @escaping @MainActor () -> Void
     ) {
-        self.image = image
-        self.sourceFrame = sourceFrame
-        self.sourceCornerRadius = sourceCornerRadius
+        self.pages = pages
+        self.index = index
         self.expandedCornerRadius = expandedCornerRadius
         self.showsControls = showsControls
         self.onShare = onShare
+        self.onPageChange = onPageChange
         self.onWillDismiss = onWillDismiss
         self.onDismiss = onDismiss
         super.init(nibName: nil, bundle: nil)
@@ -258,6 +335,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
 
         setupNavigationBar()
         if showsControls { setupToolbar() }
+        if pages.count > 1 { setupPageControl() }
 
         panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         panGesture.delegate = self
@@ -266,6 +344,27 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         singleTapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         singleTapGesture.numberOfTapsRequired = 1
         view.addGestureRecognizer(singleTapGesture)
+    }
+
+    private var backdropAlpha: CGFloat {
+        get { backgroundView.alpha }
+        set {
+            backgroundView.alpha = newValue
+            pageControl.alpha = newValue
+        }
+    }
+
+    private func setupPageControl() {
+        pageControl.numberOfPages = pages.count
+        pageControl.currentPage = index
+        pageControl.isUserInteractionEnabled = false
+        pageControl.alpha = 0
+        pageControl.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pageControl)
+        NSLayoutConstraint.activate([
+            pageControl.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            pageControl.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8)
+        ])
     }
 
     func expandImage() {
@@ -281,7 +380,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
                 animations: {
                     self.contentView.transform = .identity
                     self.contentView.alpha = 1
-                    self.backgroundView.alpha = 1
+                    self.backdropAlpha = 1
                 },
                 completion: { _ in
                     guard !self.isDismissing else { return }
@@ -304,7 +403,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
                 self.imageView.bounds.size = expanded.size
                 self.imageView.center = CGPoint(x: expanded.midX, y: expanded.midY)
                 self.imageView.layer.cornerRadius = self.expandedCornerRadius
-                self.backgroundView.alpha = 1
+                self.backdropAlpha = 1
             },
             completion: { _ in
                 guard !self.isDismissing else { return }
@@ -371,8 +470,95 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         imageView.bounds.size = expanded.size
         imageView.center = CGPoint(x: expanded.midX, y: expanded.midY)
         view.addSubview(imageView)
+        if pageControl.superview != nil {
+            view.bringSubviewToFront(pageControl)
+        }
         sv.removeFromSuperview()
         self.scrollView = nil
+    }
+
+    private var pageStride: CGFloat {
+        view.bounds.width + Self.pageGap
+    }
+
+    private func placePicturesBeside() {
+        for step in [-1, 1] {
+            let beside = index + step
+            guard pages.indices.contains(beside) else { continue }
+            let picture = UIImageView(image: pages[beside].image)
+            picture.contentMode = .scaleAspectFill
+            picture.clipsToBounds = true
+            picture.layer.cornerRadius = expandedCornerRadius
+            picture.frame = Self.expandedFrame(of: pages[beside].image)
+                .offsetBy(dx: CGFloat(step) * pageStride, dy: 0)
+            view.insertSubview(picture, aboveSubview: backgroundView)
+            picturesBeside.append(picture)
+        }
+    }
+
+    private func hasPage(towards translation: CGFloat) -> Bool {
+        translation < 0 ? index < pages.count - 1 : index > 0
+    }
+
+    private func slidePages(to offset: CGFloat) {
+        let slid = CGAffineTransform(translationX: offset, y: 0)
+        imageView.transform = slid
+        for picture in picturesBeside {
+            picture.transform = slid
+        }
+    }
+
+    private func releasePages(translation: CGFloat, velocity: CGFloat, cancelled: Bool) {
+        let open = hasPage(towards: translation)
+        let thrown = abs(translation) > view.bounds.width * Self.pageTurnDistance
+            || (abs(velocity) > Self.pageTurnSpeed && velocity * translation > 0)
+        let step = !cancelled && open && thrown ? (translation < 0 ? 1 : -1) : 0
+
+        let origin = imageView.transform.tx
+        let destination = -CGFloat(step) * pageStride
+        let carried = open ? velocity : velocity * Self.resistanceSlope(at: translation)
+        let timing = UISpringTimingParameters(
+            dampingRatio: 1,
+            initialVelocity: CGVector(dx: Self.relativeVelocity(carried, over: destination - origin), dy: 0)
+        )
+        let turn = UIViewPropertyAnimator(duration: 0.35, timingParameters: timing)
+        turn.addAnimations {
+            self.slidePages(to: destination)
+        }
+        turn.addCompletion { position in
+            guard position == .end else { return }
+            self.pageTurn = nil
+            self.settle(onPageBy: step)
+        }
+        pageTurn = turn
+        turn.startAnimation()
+    }
+
+    private func settle(onPageBy step: Int) {
+        if step != 0 {
+            index += step
+            imageView.image = image
+            pageControl.currentPage = index
+            saveButton?.image = UIImage(systemName: "square.and.arrow.down")
+            saveButton?.isEnabled = true
+            onPageChange(image)
+        }
+        for picture in picturesBeside {
+            picture.removeFromSuperview()
+        }
+        picturesBeside = []
+        pansSideways = false
+        imageView.transform = .identity
+        installScrollView()
+    }
+
+    private func finishPageTurn() {
+        if let turn = pageTurn, turn.state == .active {
+            turn.stopAnimation(false)
+            turn.finishAnimation(at: .end)
+        } else if pansSideways {
+            settle(onPageBy: 0)
+        }
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -406,6 +592,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
     private func collapseImage(velocity: CGPoint = .zero, completion: @escaping @MainActor () -> Void) {
         guard !isDismissing else { return }
         finishReturn()
+        finishPageTurn()
         uninstallScrollView()
         isDismissing = true
         view.window?.isUserInteractionEnabled = false
@@ -438,7 +625,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
             }
             let settle = UIViewPropertyAnimator(duration: duration, dampingRatio: Self.springDamping) {
                 self.contentView.transform = Self.departureScale
-                self.backgroundView.alpha = 0
+                self.backdropAlpha = 0
             }
             settle.addCompletion { _ in
                 completion()
@@ -479,7 +666,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         let settle = UIViewPropertyAnimator(duration: duration, dampingRatio: Self.springDamping) {
             self.imageView.bounds.size = source.size
             self.imageView.layer.cornerRadius = self.sourceCornerRadius
-            self.backgroundView.alpha = 0
+            self.backdropAlpha = 0
         }
         settle.addCompletion { _ in
             completion()
@@ -503,7 +690,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         }
         let settle = UIViewPropertyAnimator(duration: duration, dampingRatio: Self.springDamping) {
             self.imageView.transform = .identity
-            self.backgroundView.alpha = 1
+            self.backdropAlpha = 1
         }
         settle.addCompletion { position in
             guard position == .end else { return }
@@ -602,7 +789,23 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         switch gesture.state {
         case .began:
             finishReturn()
+            finishPageTurn()
             uninstallScrollView()
+            let velocity = gesture.velocity(in: view)
+            pansSideways = pages.count > 1 && abs(velocity.x) > abs(velocity.y)
+            if pansSideways {
+                placePicturesBeside()
+            }
+
+        case .changed where pansSideways:
+            slidePages(to: hasPage(towards: translation.x) ? translation.x : Self.resisted(translation.x))
+
+        case .ended where pansSideways, .cancelled where pansSideways:
+            releasePages(
+                translation: translation.x,
+                velocity: gesture.velocity(in: view).x,
+                cancelled: gesture.state == .cancelled
+            )
 
         case .changed:
             let progress = min(max(translation.y, 0) / 300, 1)
@@ -612,7 +815,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
 
             imageView.transform = CGAffineTransform(translationX: offsetX, y: offsetY)
                 .scaledBy(x: scale, y: scale)
-            backgroundView.alpha = 1 - progress
+            backdropAlpha = 1 - progress
 
         case .ended, .cancelled:
             let velocity = releaseVelocity(of: gesture)
@@ -654,6 +857,12 @@ private extension ImageViewerViewController {
     static var dissolveBlur: CGFloat { 0.06 }
 
     static var springDamping: CGFloat { 0.85 }
+
+    static var pageGap: CGFloat { 20 }
+
+    static var pageTurnDistance: CGFloat { 0.3 }
+
+    static var pageTurnSpeed: CGFloat { 400 }
 
     static func resisted(_ offset: CGFloat) -> CGFloat {
         offset / (1 + abs(offset) / 100)
