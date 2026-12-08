@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import LinkPresentation
@@ -11,6 +12,7 @@ public final class ImageViewerController {
     private var overlayWindow: UIWindow?
     private var viewerViewController: ImageViewerViewController?
     private weak var displacedResponder: UIView?
+    private var onClose: (@MainActor () -> Void)?
 
     public private(set) var activeImage: UIImage?
 
@@ -62,39 +64,49 @@ public final class ImageViewerController {
 
     /// One picture of a set the viewer pages between: the image, and the
     /// frame of the thumbnail showing it, which is where it goes home to when
-    /// the viewer closes on it.
+    /// the viewer closes on it. A page given a `video` plays it, looping and
+    /// with sound, over its image once the page has settled; the image is the
+    /// video's still, and is what expands, pages and goes home.
     public struct Page {
         public let image: UIImage
         public let sourceFrame: CGRect
         public let sourceCornerRadius: CGFloat
+        public let video: URL?
 
-        public init(image: UIImage, sourceFrame: CGRect, sourceCornerRadius: CGFloat = 0) {
+        public init(image: UIImage, sourceFrame: CGRect, sourceCornerRadius: CGFloat = 0, video: URL? = nil) {
             self.image = image
             self.sourceFrame = sourceFrame
             self.sourceCornerRadius = sourceCornerRadius
+            self.video = video
         }
     }
 
     /// Opens a set of pictures at one of them. A sideways swipe moves to the
     /// picture beside it, `activeImage` follows the one on screen, and closing
     /// sends that one back to its own frame. With one page this is the same
-    /// as showing that image from its frame.
+    /// as showing that image from its frame. `onVideoWillPlay` is awaited
+    /// before each video page starts, which is where an app takes the audio
+    /// session; `onClose` is called once the viewer is gone.
     public func show(
         pages: [Page],
         startingAt index: Int = 0,
         expandedCornerRadius: CGFloat = 0,
         showsControls: Bool = true,
-        onShare: ShareHandler? = nil
+        onShare: ShareHandler? = nil,
+        onVideoWillPlay: (@MainActor () async -> Void)? = nil,
+        onClose: (@MainActor () -> Void)? = nil
     ) {
         guard !pages.isEmpty else { return }
         show(
             pages: pages.map {
-                ImageViewerPage(image: $0.image, sourceFrame: $0.sourceFrame, sourceCornerRadius: $0.sourceCornerRadius)
+                ImageViewerPage(image: $0.image, sourceFrame: $0.sourceFrame, sourceCornerRadius: $0.sourceCornerRadius, video: $0.video)
             },
             index: min(max(index, 0), pages.count - 1),
             expandedCornerRadius: expandedCornerRadius,
             showsControls: showsControls,
-            onShare: onShare
+            onShare: onShare,
+            onVideoWillPlay: onVideoWillPlay,
+            onClose: onClose
         )
     }
 
@@ -125,11 +137,15 @@ public final class ImageViewerController {
         index: Int,
         expandedCornerRadius: CGFloat,
         showsControls: Bool,
-        onShare: ShareHandler?
+        onShare: ShareHandler?,
+        onVideoWillPlay: (@MainActor () async -> Void)? = nil,
+        onClose: (@MainActor () -> Void)? = nil
     ) {
         guard let windowScene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first else { return }
+
+        self.onClose = onClose
 
         displacedResponder = windowScene.windows.lazy.compactMap { $0.firstResponderView }.first
         windowScene.windows.forEach { $0.endEditing(true) }
@@ -142,6 +158,7 @@ public final class ImageViewerController {
             expandedCornerRadius: expandedCornerRadius,
             showsControls: showsControls,
             onShare: onShare,
+            onVideoWillPlay: onVideoWillPlay,
             onPageChange: { [weak self] image in
                 self?.activeImage = image
             },
@@ -192,6 +209,9 @@ public final class ImageViewerController {
     }
 
     private func dismiss() {
+        let closed = onClose
+        onClose = nil
+        closed?()
         withAnimation(.easeOut(duration: 0.1)) {
             activeImage = nil
         }
@@ -212,6 +232,29 @@ private struct ImageViewerPage {
     // dissolves in and out at full size instead of expanding.
     let sourceFrame: CGRect?
     let sourceCornerRadius: CGFloat
+    var video: URL? = nil
+}
+
+// MARK: - ImageViewerVideoView
+
+private final class ImageViewerVideoView: UIView {
+    override class var layerClass: AnyClass {
+        AVPlayerLayer.self
+    }
+
+    var playerLayer: AVPlayerLayer {
+        layer as! AVPlayerLayer
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        playerLayer.videoGravity = .resizeAspectFill
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 }
 
 // MARK: - ImageViewerViewController
@@ -222,9 +265,18 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
     private let expandedCornerRadius: CGFloat
     private let showsControls: Bool
     private let onShare: ImageViewerController.ShareHandler?
+    private let onVideoWillPlay: (@MainActor () async -> Void)?
     private let onPageChange: @MainActor (UIImage) -> Void
     private let onWillDismiss: @MainActor () -> Void
     private let onDismiss: @MainActor () -> Void
+
+    private var videoView: ImageViewerVideoView?
+    private var videoPlayer: AVQueuePlayer?
+    private var videoLooper: AVPlayerLooper?
+    private var videoStart: Task<Void, Never>?
+    private var videoPaused = false
+    private var playButton: UIBarButtonItem?
+    private var pictureToolbarItems: [UIBarButtonItem] = []
 
     private var image: UIImage { pages[index].image }
     private var sourceFrame: CGRect? { pages[index].sourceFrame }
@@ -284,6 +336,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         expandedCornerRadius: CGFloat,
         showsControls: Bool,
         onShare: ImageViewerController.ShareHandler?,
+        onVideoWillPlay: (@MainActor () async -> Void)?,
         onPageChange: @escaping @MainActor (UIImage) -> Void,
         onWillDismiss: @escaping @MainActor () -> Void,
         onDismiss: @escaping @MainActor () -> Void
@@ -293,6 +346,7 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         self.expandedCornerRadius = expandedCornerRadius
         self.showsControls = showsControls
         self.onShare = onShare
+        self.onVideoWillPlay = onVideoWillPlay
         self.onPageChange = onPageChange
         self.onWillDismiss = onWillDismiss
         self.onDismiss = onDismiss
@@ -459,6 +513,64 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
         doubleTap.numberOfTapsRequired = 2
         sv.addGestureRecognizer(doubleTap)
         singleTapGesture.require(toFail: doubleTap)
+
+        startVideo()
+    }
+
+    private func startVideo() {
+        guard let url = pages[index].video, videoPlayer == nil, !isDismissing else { return }
+        let player = AVQueuePlayer()
+        videoLooper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+        videoPlayer = player
+        videoPaused = false
+
+        let surface = ImageViewerVideoView(frame: imageView.bounds)
+        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        surface.playerLayer.player = player
+        imageView.addSubview(surface)
+        videoView = surface
+
+        videoStart = Task { [weak self] in
+            await self?.onVideoWillPlay?()
+            guard let self, videoPlayer === player, !isDismissing, !videoPaused else { return }
+            player.play()
+        }
+    }
+
+    private func stopVideo() {
+        videoStart?.cancel()
+        videoStart = nil
+        videoPlayer?.pause()
+        videoLooper?.disableLooping()
+        videoView?.removeFromSuperview()
+        videoView = nil
+        videoPlayer = nil
+        videoLooper = nil
+    }
+
+    private func togglePlayback() {
+        guard let player = videoPlayer else { return }
+        videoPaused.toggle()
+        if videoPaused {
+            player.pause()
+        } else {
+            player.play()
+        }
+        playButton?.image = UIImage(systemName: videoPaused ? "play.fill" : "pause.fill")
+    }
+
+    private func refreshToolbar() {
+        guard showsControls else { return }
+        guard pages[index].video != nil else {
+            playButton = nil
+            toolbarItems = pictureToolbarItems
+            return
+        }
+        let button = UIBarButtonItem(image: UIImage(systemName: "pause.fill"), primaryAction: UIAction { [weak self] _ in
+            self?.togglePlayback()
+        })
+        playButton = button
+        toolbarItems = [button, UIBarButtonItem(systemItem: .flexibleSpace)]
     }
 
     private func uninstallScrollView() {
@@ -536,7 +648,9 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
 
     private func settle(onPageBy step: Int) {
         if step != 0 {
+            stopVideo()
             index += step
+            refreshToolbar()
             imageView.image = image
             pageControl.currentPage = index
             saveButton?.image = UIImage(systemName: "square.and.arrow.down")
@@ -589,8 +703,13 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
     // translation is zero, which repaints the background to full black over a
     // viewer that is already halfway gone. Standing the whole window down hands
     // that touch to the content underneath, which is where it was aimed.
-    private func collapseImage(velocity: CGPoint = .zero, completion: @escaping @MainActor () -> Void) {
+    private func collapseImage(velocity: CGPoint = .zero, completion gone: @escaping @MainActor () -> Void) {
         guard !isDismissing else { return }
+        videoPlayer?.isMuted = true
+        let completion: @MainActor () -> Void = {
+            self.stopVideo()
+            gone()
+        }
         finishReturn()
         finishPageTurn()
         uninstallScrollView()
@@ -750,7 +869,8 @@ private class ImageViewerViewController: UIViewController, UIScrollViewDelegate,
             present(activityVC, animated: true)
         })
         let spacer = UIBarButtonItem(systemItem: .flexibleSpace)
-        toolbarItems = [spacer, saveButton, shareButton]
+        pictureToolbarItems = [spacer, saveButton, shareButton]
+        refreshToolbar()
         navigationController?.setToolbarHidden(!controlsVisible, animated: false)
         navigationController?.toolbar.backgroundColor = .clear
     }
